@@ -3,10 +3,10 @@ Multi-agent orchestration for the Market & Competitive Research Assistant.
 
 Pipeline:
     Planner Agent   -> decomposes the research question into focused sub-queries
-    Search Agent    -> runs each sub-query through Groq's browser search tool
+    Search Agent    -> runs ALL sub-queries in PARALLEL via ThreadPoolExecutor
     Analyst Agent   -> synthesizes all findings into a structured report
     Critic Agent    -> reviews the report, flags gaps, optionally triggers
-                       one extra round of targeted search
+                       one extra round of targeted search (also parallel)
 
 Each step is a plain function so the Streamlit UI can call them one at a
 time and render live progress (this is what makes it feel like a real
@@ -18,10 +18,11 @@ from __future__ import annotations
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Iterator
 
-from openai import OpenAI, RateLimitError, APIStatusError
+from openai import OpenAI, APIStatusError
 
 MODEL = "openai/gpt-oss-120b"
 SEARCH_MODEL = "groq/compound-mini"
@@ -82,6 +83,20 @@ def _complete(client: OpenAI, prompt: str, max_tokens: int, model: str = MODEL):
             time.sleep(6)
 
 
+def _stream_complete(client: OpenAI, prompt: str, max_tokens: int, model: str = MODEL) -> Iterator[str]:
+    """Streaming version of _complete — yields text chunks as they arrive."""
+    stream = client.chat.completions.create(
+        model=model,
+        max_tokens=max_tokens,
+        messages=[{"role": "user", "content": prompt}],
+        stream=True,
+    )
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content
+        if delta:
+            yield delta
+
+
 def plan(client: OpenAI, question: str, n_queries: int = 4) -> list[str]:
     """Decompose the research question into focused, independently-searchable sub-queries."""
     prompt = f"""You are a research planning agent. A user wants a market/competitive
@@ -110,16 +125,16 @@ Example: ["sub-question 1", "sub-question 2"]
 
 
 # --------------------------------------------------------------------------
-# Agent 2: Search
+# Agent 2: Search  (parallel-capable)
 # --------------------------------------------------------------------------
 
 def search(client: OpenAI, sub_query: str, max_results: int = 5) -> SearchResult:
     """Run one sub-query with Groq Compound's built-in browser search."""
-    
+
     # Truncate overly long queries that cause 413 Request Entity Too Large
     if len(sub_query) > 400:
         sub_query = sub_query[:400] + "..."
-        
+
     prompt = f"""Search the web for: {sub_query}
 
 Return a concise, factual evidence summary with the most relevant source URLs.
@@ -132,7 +147,6 @@ Use no more than {max_results} sources and clearly separate each source."""
                 extra_body={"compound_custom": {"tools": {"enabled_tools": ["web_search"]}}},
             )
             snippets = [{"title": "Groq web search", "url": "", "content": _response_text(resp)}]
-            time.sleep(2)  # Prevent rapid sequential hits to the search backend
             return SearchResult(query=sub_query, snippets=snippets)
         except APIStatusError as e:
             if attempt == 3:
@@ -142,9 +156,40 @@ Use no more than {max_results} sources and clearly separate each source."""
                 snippets = [{"title": "Search API Error", "url": "", "content": f"Search failed with fatal error {e.status_code}. Skipping."}]
                 return SearchResult(query=sub_query, snippets=snippets)
             time.sleep(6)
-    
+
     # Fallback just in case
     return SearchResult(query=sub_query, snippets=[{"title": "Error", "url": "", "content": "Unknown error"}])
+
+
+def search_parallel(
+    client: OpenAI,
+    queries: list[str],
+    max_workers: int = 4,
+    progress_cb: Callable[[SearchResult], None] | None = None,
+) -> list[SearchResult]:
+    """Run multiple search queries in parallel using a thread pool.
+    
+    Returns results in the same order as `queries` (not completion order).
+    Calls `progress_cb(result)` as each individual result arrives so the
+    UI can render live updates.
+    """
+    results: dict[int, SearchResult] = {}
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # Map future -> original index so we can re-order later
+        future_to_idx = {
+            executor.submit(search, client, q): i
+            for i, q in enumerate(queries)
+        }
+        for future in as_completed(future_to_idx):
+            idx = future_to_idx[future]
+            result = future.result()
+            results[idx] = result
+            if progress_cb:
+                progress_cb(result)
+
+    # Return in original query order
+    return [results[i] for i in range(len(queries))]
 
 
 # --------------------------------------------------------------------------
@@ -191,6 +236,32 @@ explicitly rather than filling the gap.
     return _response_text(resp)
 
 
+def analyze_stream(client: OpenAI, question: str, results: list[SearchResult]) -> Iterator[str]:
+    """Streaming version of analyze — yields text chunks for live UI rendering."""
+    evidence = _format_results_for_prompt(results)
+    prompt = f"""You are a senior market research analyst. Using ONLY the evidence below,
+write a structured research report answering this question:
+
+"{question}"
+
+EVIDENCE:
+{evidence}
+
+Write the report with these sections:
+1. Executive Summary (3-4 sentences)
+2. Key Findings (one subsection per sub-question, with inline citation markers
+   like [1], [2] referencing the numbered sources under each sub-question)
+3. Risks & Open Questions
+4. Conclusion (a proper wrap-up)
+5. Sources (list all unique URLs used)
+
+Be concrete and quantitative where the evidence supports it. Do not invent
+facts not present in the evidence. If evidence is thin on a point, say so
+explicitly rather than filling the gap.
+"""
+    yield from _stream_complete(client, prompt, max_tokens=3500)
+
+
 # --------------------------------------------------------------------------
 # Agent 4: Critic
 # --------------------------------------------------------------------------
@@ -235,12 +306,12 @@ def finalize(
     """Merge follow-up evidence into the final report."""
     if not follow_up_results:
         return report
-    
+
     evidence = _format_results_for_prompt(follow_up_results, max_chars=8000)
-    
+
     # Truncate report just in case it ballooned, to stay under 8k tokens total
     safe_report = report if len(report) < 10000 else report[:10000] + "\n...[TRUNCATED]"
-    
+
     prompt = f"""You previously drafted this research report on "{question}":
 
 {safe_report}
@@ -254,6 +325,34 @@ to include any new URLs used.
 """
     resp = _complete(client, prompt, max_tokens=3500)
     return _response_text(resp)
+
+
+def finalize_stream(
+    client: OpenAI,
+    question: str,
+    report: str,
+    follow_up_results: list[SearchResult],
+) -> Iterator[str]:
+    """Streaming version of finalize."""
+    if not follow_up_results:
+        yield report
+        return
+
+    evidence = _format_results_for_prompt(follow_up_results, max_chars=8000)
+    safe_report = report if len(report) < 10000 else report[:10000] + "\n...[TRUNCATED]"
+
+    prompt = f"""You previously drafted this research report on "{question}":
+
+{safe_report}
+
+New follow-up evidence has been gathered to address gaps:
+{evidence}
+
+Revise and return the FULL final report, integrating this new evidence
+where relevant. Keep the same section structure. Update the Sources list
+to include any new URLs used.
+"""
+    yield from _stream_complete(client, prompt, max_tokens=3500)
 
 
 # --------------------------------------------------------------------------
@@ -271,8 +370,8 @@ def run_pipeline(question: str, progress_cb: Callable[[str], None] | None = None
     log("Planning sub-queries...")
     state.sub_queries = plan(client, question)
 
-    log("Searching...")
-    state.search_results = [search(client, q) for q in state.sub_queries]
+    log("Searching (parallel)...")
+    state.search_results = search_parallel(client, state.sub_queries)
 
     log("Drafting report...")
     state.report = analyze(client, question, state.search_results)
@@ -283,8 +382,8 @@ def run_pipeline(question: str, progress_cb: Callable[[str], None] | None = None
     state.follow_up_queries = crit.get("follow_up_queries", [])
 
     if state.follow_up_queries:
-        log("Running follow-up searches...")
-        state.follow_up_results = [search(client, q) for q in state.follow_up_queries]
+        log("Running follow-up searches (parallel)...")
+        state.follow_up_results = search_parallel(client, state.follow_up_queries)
         log("Finalizing report...")
         state.final_report = finalize(client, question, state.report, state.follow_up_results)
     else:

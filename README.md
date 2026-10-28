@@ -56,7 +56,7 @@ Final Report   ──► Download as PDF or Markdown
 ### 1. Clone & install
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/agentscope.git
+git clone https://github.com/Loop24Infility/agentscope.git
 cd agentscope
 python -m venv venv && source venv/bin/activate  # Windows: venv\Scripts\activate
 pip install -r requirements.txt
